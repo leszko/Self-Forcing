@@ -6,6 +6,7 @@ import os
 import re
 import random
 import time
+import traceback
 import base64
 import argparse
 import hashlib
@@ -309,13 +310,24 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
         pipeline._initialize_kv_cache(batch_size=1, dtype=torch.float16, device=gpu)
         pipeline._initialize_crossattn_cache(batch_size=1, dtype=torch.float16, device=gpu)
 
-        noise = torch.randn([1, 21, 16, 60, 104], device=gpu, dtype=torch.float16, generator=rnd)
-
         # Generation parameters
-        num_blocks = 7
+        num_blocks = 70
         current_start_frame = 0
         num_input_frames = 0
+        
+        # Debug: Check pipeline configuration
+        print(f"🔍 Pipeline num_frame_per_block: {pipeline.num_frame_per_block}")
+        print(f"🔍 Pipeline frame_seq_length: {pipeline.frame_seq_length}")
+        
         all_num_frames = [pipeline.num_frame_per_block] * num_blocks
+        total_frames = num_blocks * pipeline.num_frame_per_block
+        
+        # Debug: Check calculated values
+        print(f"🔍 Total frames: {total_frames}")
+        print(f"🔍 All num frames (first 10): {all_num_frames[:10]}")
+        
+        noise = torch.randn([1, total_frames, 16, 60, 104], device=gpu, dtype=torch.float16, generator=rnd)
+
         if current_use_taehv:
             vae_cache = None
         else:
@@ -331,6 +343,11 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
         for idx, current_num_frames in enumerate(all_num_frames):
             if not generation_active or stop_event.is_set():
                 break
+                
+            # Ensure current_num_frames is valid
+            if current_num_frames <= 0:
+                print(f"❌ Block {idx+1} has invalid current_num_frames: {current_num_frames}")
+                continue
 
             progress = int(((idx + 1) / len(all_num_frames)) * 80) + 15
 
@@ -346,8 +363,28 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
 
             block_start_time = time.time()
 
-            noisy_input = noise[:, current_start_frame -
-                                num_input_frames:current_start_frame + current_num_frames - num_input_frames]
+            # Debug: Check slice parameters
+            slice_start = current_start_frame - num_input_frames
+            slice_end = current_start_frame + current_num_frames - num_input_frames
+            print(f"🔍 Block {idx+1}: slice_start={slice_start}, slice_end={slice_end}, current_num_frames={current_num_frames}")
+            print(f"🔍 Block {idx+1}: noise.shape={noise.shape}")
+            
+            noisy_input = noise[:, slice_start:slice_end]
+            print(f"🔍 Block {idx+1}: noisy_input.shape={noisy_input.shape}")
+            
+            # Additional check for slice validity
+            if slice_start >= slice_end:
+                print(f"❌ Block {idx+1}: Invalid slice! slice_start={slice_start} >= slice_end={slice_end}")
+                continue
+            
+            if noisy_input.shape[1] == 0:
+                print(f"❌ Skipping block {idx+1}: noisy_input has zero frames! (start={slice_start}, end={slice_end})")
+                continue
+            
+            # Additional safety check to ensure we have valid input
+            if noisy_input.shape[1] <= 0:
+                print(f"❌ Block {idx+1} has invalid input shape: {noisy_input.shape}")
+                continue
 
             # Denoising loop
             denoising_start = time.time()
@@ -359,6 +396,17 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
                                       dtype=torch.int64) * current_timestep
 
                 if index < len(pipeline.denoising_step_list) - 1:
+                    # Ensure we have valid input before calling transformer
+                    if noisy_input.shape[1] <= 0:
+                        print(f"❌ Skipping denoising step {index}: noisy_input has invalid shape {noisy_input.shape}")
+                        break
+                    
+                    # Additional check for tensor validity
+                    if torch.isnan(noisy_input).any() or torch.isinf(noisy_input).any():
+                        print(f"❌ Skipping denoising step {index}: noisy_input contains NaN or Inf values")
+                        break
+                    
+                    print(f"🔍 Block {idx+1}, Step {index}: Calling transformer with noisy_input.shape={noisy_input.shape}")
                     _, denoised_pred = transformer(
                         noisy_image_or_video=noisy_input,
                         conditional_dict=conditional_dict,
@@ -374,6 +422,17 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
                         next_timestep * torch.ones([1 * current_num_frames], device=noise.device, dtype=torch.long)
                     ).unflatten(0, denoised_pred.shape[:2])
                 else:
+                    # Ensure we have valid input before calling transformer
+                    if noisy_input.shape[1] <= 0:
+                        print(f"❌ Skipping final denoising step: noisy_input has invalid shape {noisy_input.shape}")
+                        break
+                    
+                    # Additional check for tensor validity
+                    if torch.isnan(noisy_input).any() or torch.isinf(noisy_input).any():
+                        print(f"❌ Skipping final denoising step: noisy_input contains NaN or Inf values")
+                        break
+                    
+                    print(f"🔍 Block {idx+1}, Final Step: Calling transformer with noisy_input.shape={noisy_input.shape}")
                     _, denoised_pred = transformer(
                         noisy_image_or_video=noisy_input,
                         conditional_dict=conditional_dict,
@@ -394,14 +453,18 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
 
             # Update KV cache for next block
             if idx != len(all_num_frames) - 1:
-                transformer(
-                    noisy_image_or_video=denoised_pred,
-                    conditional_dict=conditional_dict,
-                    timestep=torch.zeros_like(timestep),
-                    kv_cache=pipeline.kv_cache1,
-                    crossattn_cache=pipeline.crossattn_cache,
-                    current_start=current_start_frame * pipeline.frame_seq_length,
-                )
+                # Ensure we have valid denoised_pred before updating KV cache
+                if denoised_pred.shape[1] <= 0:
+                    print(f"❌ Skipping KV cache update for block {idx+1}: denoised_pred has invalid shape {denoised_pred.shape}")
+                else:
+                    transformer(
+                        noisy_image_or_video=denoised_pred,
+                        conditional_dict=conditional_dict,
+                        timestep=torch.zeros_like(timestep),
+                        kv_cache=pipeline.kv_cache1,
+                        crossattn_cache=pipeline.crossattn_cache,
+                        current_start=current_start_frame * pipeline.frame_seq_length,
+                    )
 
             # Decode to pixels and send frames immediately
             print(f"🎨 Decoding block {idx+1} to pixels...")
@@ -419,6 +482,11 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
                 pixels = torch.cat(all_current_pixels, dim=1)
                 if idx == 0:
                     pixels = pixels[:, 3:, :, :, :]  # Skip first 3 frames of first block
+                else:
+                    if pixels.shape[1] > 12:
+                        pixels = pixels[:, 12:, :, :, :]
+                    else:
+                        print(f"⚠️ Not enough frames to skip 12, got {pixels.shape[1]}")
             else:
                 if current_use_taehv:
                     if vae_cache is None:
@@ -432,12 +500,19 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
                     if idx == 0:
                         pixels = pixels[:, 3:, :, :, :]  # Skip first 3 frames of first block
                     else:
-                        pixels = pixels[:, 12:, :, :, :]
-
+                        if pixels.shape[1] > 12:
+                            pixels = pixels[:, 12:, :, :, :]
+                        else:
+                            print(f"⚠️ Not enough frames to skip 12, got {pixels.shape[1]}")
                 else:
                     pixels, vae_cache = current_vae_decoder(denoised_pred.half(), *vae_cache)
                     if idx == 0:
                         pixels = pixels[:, 3:, :, :, :]  # Skip first 3 frames of first block
+                    else:
+                        if pixels.shape[1] > 12:
+                            pixels = pixels[:, 12:, :, :, :]
+                        else:
+                            print(f"⚠️ Not enough frames to skip 12, got {pixels.shape[1]}")
 
             decode_time = time.time() - decode_start
             print(f"🎨 Block {idx+1} VAE decoding completed in {decode_time:.2f}s")
@@ -488,6 +563,7 @@ def generate_video_stream(prompt, seed, enable_torch_compile=False, enable_fp8=F
 
     except Exception as e:
         print(f"❌ Generation failed: {e}")
+        traceback.print_exc()
         try:
             socketio.emit('error', {
                 'message': f'Generation failed: {str(e)}',

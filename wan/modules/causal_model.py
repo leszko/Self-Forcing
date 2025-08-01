@@ -26,6 +26,9 @@ flex_attention = torch.compile(
 
 def causal_rope_apply(x, grid_sizes, freqs, start_frame=0):
     n, c = x.size(2), x.size(3) // 2
+    
+    # Debug input to causal_rope_apply
+    print(f"🔍 causal_rope_apply input - x.shape: {x.shape}, grid_sizes: {grid_sizes}, start_frame: {start_frame}")
 
     # split freqs
     freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
@@ -52,7 +55,10 @@ def causal_rope_apply(x, grid_sizes, freqs, start_frame=0):
 
         # append to collection
         output.append(x_i)
-    return torch.stack(output).type_as(x)
+    
+    result = torch.stack(output).type_as(x)
+    print(f"🔍 causal_rope_apply output - result.shape: {result.shape}")
+    return result
 
 
 class CausalWanSelfAttention(nn.Module):
@@ -103,6 +109,13 @@ class CausalWanSelfAttention(nn.Module):
             block_mask (BlockMask)
         """
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+        
+        # Check if input tensor has valid dimensions
+        if s == 0:
+            print(f"⚠️ Warning: Input tensor x has 0 in second dimension. x.shape: {x.shape}")
+            # Return a dummy output to prevent downstream errors
+            return torch.zeros_like(x)
+            
         if cache_start is None:
             cache_start = current_start
 
@@ -114,6 +127,9 @@ class CausalWanSelfAttention(nn.Module):
             return q, k, v
 
         q, k, v = qkv_fn(x)
+        
+        # Debug QKV shapes
+        print(f"🔍 QKV shapes - q: {q.shape}, k: {k.shape}, v: {v.shape}")
 
         if kv_cache is None:
             # if it is teacher forcing training?
@@ -197,13 +213,32 @@ class CausalWanSelfAttention(nn.Module):
                 q, grid_sizes, freqs, start_frame=current_start_frame).type_as(v)
             roped_key = causal_rope_apply(
                 k, grid_sizes, freqs, start_frame=current_start_frame).type_as(v)
+            
+            # Debug rope application results
+            print(f"🔍 After rope - roped_query: {roped_query.shape}, roped_key: {roped_key.shape}")
 
             current_end = current_start + roped_query.shape[1]
             sink_tokens = self.sink_size * frame_seqlen
             # If we are using local attention and the current KV cache size is larger than the local attention size, we need to truncate the KV cache
             kv_cache_size = kv_cache["k"].shape[1]
             num_new_tokens = roped_query.shape[1]
-            if self.local_attn_size != -1 and (current_end > kv_cache["global_end_index"].item()) and (
+            
+            # Debug information
+            if num_new_tokens == 0:
+                print(f"⚠️ Warning: num_new_tokens is 0. roped_query.shape: {roped_query.shape}, roped_key.shape: {roped_key.shape}")
+                print(f"⚠️ Debug: current_start={current_start}, current_end={current_end}, frame_seqlen={frame_seqlen}")
+                print(f"⚠️ Debug: q.shape={q.shape}, k.shape={k.shape}, v.shape={v.shape}")
+            
+            # Skip KV cache update if there are no new tokens to add
+            if num_new_tokens == 0:
+                # Just update the attention computation with existing cache
+                local_end_index = kv_cache["local_end_index"].item()
+                x = attention(
+                    roped_query,
+                    kv_cache["k"][:, max(0, local_end_index - self.max_attention_size):local_end_index],
+                    kv_cache["v"][:, max(0, local_end_index - self.max_attention_size):local_end_index]
+                )
+            elif self.local_attn_size != -1 and (current_end > kv_cache["global_end_index"].item()) and (
                     num_new_tokens + kv_cache["local_end_index"].item() > kv_cache_size):
                 # Calculate the number of new tokens added in this step
                 # Shift existing cache content left to discard oldest tokens
@@ -218,21 +253,97 @@ class CausalWanSelfAttention(nn.Module):
                 local_end_index = kv_cache["local_end_index"].item() + current_end - \
                     kv_cache["global_end_index"].item() - num_evicted_tokens
                 local_start_index = local_end_index - num_new_tokens
-                kv_cache["k"][:, local_start_index:local_end_index] = roped_key
-                kv_cache["v"][:, local_start_index:local_end_index] = v
+                # Only assign if we have valid tensors
+                if num_new_tokens > 0:
+                    print(f"🔍 IF block KV cache assignment - local_start_index: {local_start_index}, local_end_index: {local_end_index}")
+                    print(f"🔍 IF block KV cache assignment - num_evicted_tokens: {num_evicted_tokens}")
+                    
+                    # Check if the slice is valid
+                    if local_start_index >= local_end_index:
+                        print(f"⚠️ Warning: Invalid slice indices in IF block! local_start_index={local_start_index} >= local_end_index={local_end_index}")
+                        # Skip this assignment but continue processing
+                        pass
+                    elif local_start_index < 0:
+                        print(f"⚠️ Warning: Negative local_start_index in IF block! local_start_index={local_start_index}")
+                        # Adjust to start from 0
+                        local_start_index = 0
+                        if local_end_index > 0:
+                            kv_cache["k"][:, local_start_index:local_end_index] = roped_key[:, :local_end_index]
+                            kv_cache["v"][:, local_start_index:local_end_index] = v[:, :local_end_index]
+                    elif local_end_index > kv_cache["k"].shape[1]:
+                        print(f"⚠️ Warning: local_end_index exceeds cache size in IF block! local_end_index={local_end_index}, cache_size={kv_cache['k'].shape[1]}")
+                        # Adjust to fit within cache
+                        local_end_index = kv_cache["k"].shape[1]
+                        if local_start_index < local_end_index:
+                            kv_cache["k"][:, local_start_index:local_end_index] = roped_key[:, :(local_end_index - local_start_index)]
+                            kv_cache["v"][:, local_start_index:local_end_index] = v[:, :(local_end_index - local_start_index)]
+                    else:
+                        kv_cache["k"][:, local_start_index:local_end_index] = roped_key
+                        kv_cache["v"][:, local_start_index:local_end_index] = v
             else:
                 # Assign new keys/values directly up to current_end
                 local_end_index = kv_cache["local_end_index"].item() + current_end - kv_cache["global_end_index"].item()
                 local_start_index = local_end_index - num_new_tokens
-                kv_cache["k"][:, local_start_index:local_end_index] = roped_key
-                kv_cache["v"][:, local_start_index:local_end_index] = v
-            x = attention(
-                roped_query,
-                kv_cache["k"][:, max(0, local_end_index - self.max_attention_size):local_end_index],
-                kv_cache["v"][:, max(0, local_end_index - self.max_attention_size):local_end_index]
-            )
-            kv_cache["global_end_index"].fill_(current_end)
-            kv_cache["local_end_index"].fill_(local_end_index)
+                # Only assign if we have valid tensors
+                if num_new_tokens > 0:
+                    print(f"🔍 ELSE block KV cache assignment - local_start_index: {local_start_index}, local_end_index: {local_end_index}")
+                    print(f"🔍 ELSE block KV cache assignment - roped_key.shape: {roped_key.shape}, v.shape: {v.shape}")
+                    print(f"🔍 ELSE block KV cache assignment - kv_cache['k'].shape: {kv_cache['k'].shape}")
+                    print(f"🔍 ELSE block KV cache assignment - kv_cache['local_end_index']: {kv_cache['local_end_index'].item()}, kv_cache['global_end_index']: {kv_cache['global_end_index'].item()}")
+                    print(f"🔍 ELSE block KV cache assignment - current_end: {current_end}, num_new_tokens: {num_new_tokens}")
+                    
+                    # Check if the slice is valid
+                    if local_start_index >= local_end_index:
+                        print(f"⚠️ Warning: Invalid slice indices in ELSE block! local_start_index={local_start_index} >= local_end_index={local_end_index}")
+                        # Skip this assignment but continue processing
+                        pass
+                    elif local_start_index < 0:
+                        print(f"⚠️ Warning: Negative local_start_index in ELSE block! local_start_index={local_start_index}")
+                        # Adjust to start from 0
+                        local_start_index = 0
+                        if local_end_index > 0:
+                            kv_cache["k"][:, local_start_index:local_end_index] = roped_key[:, :local_end_index]
+                            kv_cache["v"][:, local_start_index:local_end_index] = v[:, :local_end_index]
+                    elif local_end_index > kv_cache["k"].shape[1]:
+                        print(f"⚠️ Warning: local_end_index exceeds cache size! local_end_index={local_end_index}, cache_size={kv_cache['k'].shape[1]}")
+                        # Adjust to fit within cache
+                        local_end_index = kv_cache["k"].shape[1]
+                        if local_start_index < local_end_index:
+                            kv_cache["k"][:, local_start_index:local_end_index] = roped_key[:, :(local_end_index - local_start_index)]
+                            kv_cache["v"][:, local_start_index:local_end_index] = v[:, :(local_end_index - local_start_index)]
+                    else:
+                        # Check if the slice would result in an empty tensor
+                        slice_size = local_end_index - local_start_index
+                        if slice_size <= 0:
+                            print(f"⚠️ Warning: Invalid slice size in ELSE block! slice_size={slice_size}")
+                            # Skip this assignment but continue processing
+                            pass
+                        else:
+                            kv_cache["k"][:, local_start_index:local_end_index] = roped_key
+                            kv_cache["v"][:, local_start_index:local_end_index] = v
+            # Compute attention and update cache indices
+            if num_new_tokens > 0:
+                x = attention(
+                    roped_query,
+                    kv_cache["k"][:, max(0, local_end_index - self.max_attention_size):local_end_index],
+                    kv_cache["v"][:, max(0, local_end_index - self.max_attention_size):local_end_index]
+                )
+                kv_cache["global_end_index"].fill_(current_end)
+                kv_cache["local_end_index"].fill_(local_end_index)
+            else:
+                # If no new tokens, we need to compute attention with existing cache
+                # but we need to handle the case where roped_query might be empty
+                if roped_query.shape[1] > 0:
+                    x = attention(
+                        roped_query,
+                        kv_cache["k"][:, max(0, local_end_index - self.max_attention_size):local_end_index],
+                        kv_cache["v"][:, max(0, local_end_index - self.max_attention_size):local_end_index]
+                    )
+                else:
+                    # If roped_query is empty, we need to create a dummy output
+                    # This should not happen in normal operation, but let's handle it gracefully
+                    print(f"⚠️ Warning: roped_query is empty. Creating dummy output.")
+                    x = torch.zeros_like(roped_query)
 
         # output
         x = x.flatten(2)
